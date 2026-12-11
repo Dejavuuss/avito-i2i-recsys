@@ -59,13 +59,13 @@
 
 ### Стадия 2: Признаки и ранжирование (`src/features.py`, `src/ranker.py`)
 
-Модель - **LightGBM (`LGBMRanker`, `objective="lambdarank"`, `eval_at=[10]`)**, напрямую оптимизирующая `NDCG@10` с фиксированным `seed=42` и `deterministic=True` для полной воспроизводимости.
+Модель - бленд двух LightGBM: **`LGBMRanker` (`objective="lambdarank"`, `eval_at=[10]`)** и **`LGBMClassifier` (`objective="binary"`)** с z-нормировкой скоров внутри каждого запроса (50/50), фиксированным `seed=42` и `deterministic=True` для полной воспроизводимости. После подбора числа итераций на `Val` обе модели дообучаются на полном наборе `Train 1 + Train 2 + Val` (3 среза, 8.57 млн строк) перед инференсом на `Test`.
 
-Используется 46 интерпретируемых признаков (все рассчитываются до момента инференса):
+Используется 50 интерпретируемых признаков (все рассчитываются до момента инференса):
 - **Скоры и ранги со Стадии 1:** `anchor_i2i_score/rank`, `anchor_intent_i2i_score`, `user_i2i_score/rank`, `user_intent_i2i_score`, `user_hist_score/rank`, `pop_loc_rank`, `pop_reg_rank`, `rrf_score`, `n_sources`.
-- **User-Item взаимодействия:** `ui_views`, `ui_favs`, `ui_last_age_hours`, `ui_diff_anchor_hours`, `ui_abs_diff_anchor_hours` (показывает, смотрел ли пользователь объявления в одной сессии).
-- **Статистики кандидата (Item):** просмотры/избранное/сообщения за 24ч, 7д и всё время, сглаженные конверсии `item_ctr_msg`, `item_ctr_fav`, тренд просмотров `item_views_trend`, свежесть `item_recency_hours` и возраст `item_age_hours`.
-- **Контекст опорного объявления и пользователя:** `same_location`, `anchor_age_hours`, `anchor_views_all`, `anchor_msgs_all`, `item_to_anchor_views_ratio`, активность и конверсия пользователя (`user_views_all`, `user_views_24h`, `user_favs_all`, `user_msgs_all`, `user_msg_rate`).
+- **User-Item взаимодействия:** `ui_views`, `ui_views_6h`, `ui_favs`, `ui_last_age_hours`, `ui_diff_anchor_hours`, `ui_abs_diff_anchor_hours` (показывает, смотрел ли пользователь объявления в одной сессии).
+- **Статистики кандидата (Item):** просмотры/избранное/сообщения за 6ч, 24ч, 7д и всё время, сглаженные конверсии `item_ctr_msg`, `item_ctr_fav`, тренд просмотров `item_views_trend`, свежесть `item_recency_hours` и возраст `item_age_hours`.
+- **Контекст опорного объявления и пользователя:** `same_location`, `user_loc_share` (доля просмотров покупателя в локации кандидата), `anchor_age_hours`, `anchor_views_all`, `anchor_msgs_all`, `item_to_anchor_views_ratio`, активность и конверсия пользователя (`user_views_all`, `user_views_24h`, `user_favs_all`, `user_msgs_all`, `user_msg_rate`).
 - **Относительные признаки внутри запроса:** `rrf_score_rel`, `user_i2i_score_rel`, `anchor_i2i_score_rel`, `user_intent_i2i_score_rel`, `anchor_intent_i2i_score_rel`, `item_msgs_7d_rel` (нормировка на максимум в рамках одного `request_id`).
 
 ---
@@ -79,19 +79,22 @@
 | Train 1 (`-72ч`), Стадия 1: RRF baseline | 0.4171 | 0.16790 |
 | Train 2 (`-48ч`), Стадия 1: RRF baseline | 0.3911 | 0.15400 |
 | Val (`-24ч`), Стадия 1: RRF baseline | **0.3774** | **0.15720** |
-| **Val (`-24ч`), Стадия 2: LightGBM LambdaRank (46 признаков)** | **0.3774** | **0.17210** |
+| Val (`-24ч`), Стадия 2: LightGBM LambdaRank | 0.3774 | 0.17142 |
+| Val (`-24ч`), Стадия 2: LightGBM Binary | 0.3774 | 0.17140 |
+| **Val (`-24ч`), Стадия 2: Blend 50/50 (50 признаков)** | **0.3774** | **0.17196** |
 
-Ранжировщик даёт прирост **+0.01490 NDCG@10** (+9.5% относительно RRF-бейзлайна).
+Ранжировщик даёт прирост **+0.01476 NDCG@10** (+9.4% относительно RRF-бейзлайна).
 
 Топ-10 самых важных признаков модели (по `gain` на `Val`):
-1. `user_hist_rank` / `user_hist_score` - недавние просмотры и избранное самого пользователя;
-2. `rrf_score_rel` / `rrf_score` - относительный и абсолютный скор со стадии кандидатогенерации;
+1. `rrf_score_rel` / `rrf_score` - относительный и абсолютный скор со стадии кандидатогенерации;
+2. `user_hist_rank` / `user_hist_score` - недавние просмотры и избранное самого пользователя;
 3. `item_recency_hours` - как давно по объявлению была активность (отсекает «зависшие» объявления);
 4. `item_ctr_msg` - сглаженная конверсия объявления из просмотра в сообщение;
 5. `user_i2i_score_rel` - относительный скор в 2-hop i2i профиле пользователя;
 6. `user_msg_rate` / `user_views_24h` - активность и склонность пользователя писать продавцам;
 7. `ui_favs` - факт добавления кандидата в избранное этим пользователем;
-8. `item_views_trend` - краткосрочный тренд просмотров (24ч относительно средней за 7д).
+8. `item_views_trend` - краткосрочный тренд просмотров (24ч относительно средней за 7д);
+9. `user_loc_share` - географическая привязка покупателя к локации кандидата.
 
 ---
 
@@ -136,8 +139,8 @@
 └── src/
     ├── config.py         # Константы, временные окна и гиперпараметры
     ├── candidates.py     # Стадия 1: кандидатогенерация по бакетам + RRF
-    ├── features.py       # Стадия 2: сбор FeatureStore и 46 признаков без ликов
-    ├── ranker.py         # Обучение и батчевый инференс LightGBM LambdaRank
+    ├── features.py       # Стадия 2: сбор FeatureStore и 50 признаков без ликов
+    ├── ranker.py         # Обучение и батчевый инференс LightGBM (LambdaRank + Binary)
     └── metrics.py        # Реализация NDCG@10 и Recall@100 по формулам задания
 ```
 

@@ -18,7 +18,7 @@ from src.candidates import iter_candidate_batches, prepare_prev_messages
 from src.config import PipelineConfig
 from src.features import FEATURE_COLS, build_feature_store, build_feature_table
 from src.metrics import evaluate_predictions
-from src.ranker import predict_scores, train_ranker
+from src.ranker import BlendRanker, predict_scores, refit_ranker_on_full, train_ranker
 
 
 def build_offline_split(
@@ -184,12 +184,13 @@ def prepare_dataset_for_split(
 
 
 def score_and_extract_top_k(
-    model: lgb.LGBMRanker,
+    model: BlendRanker,
     feat_df: pl.DataFrame,
     top_k: int = 10,
+    mode: str = "blend",
 ) -> Dict[int, List[int]]:
     """Предсказывает скоры и возвращает top_k item_id для каждого req_idx (детерминированно)."""
-    scores = predict_scores(model, feat_df, FEATURE_COLS)
+    scores = predict_scores(model, feat_df, FEATURE_COLS, mode=mode)
     scored = (
         feat_df.select(["req_idx", "item_id"])
         .with_columns(pl.Series("score", scores))
@@ -219,7 +220,7 @@ def write_submission(
 
 
 def run_inference(
-    model: lgb.LGBMRanker,
+    model: BlendRanker,
     history_path: str,
     catalog_df: pl.DataFrame,
     requests_raw: pl.DataFrame,
@@ -320,20 +321,45 @@ def main() -> None:
     print(f"[val] Запросов: {len(val_reqs):,}")
     val_df = prepare_dataset_for_split("val", history_path, catalog_df, val_reqs, val_gt, cfg.val_cutoff_us, cfg)
 
-    print("\n=== Шаг 3: Обучение LightGBM LambdaRank ===")
+    print("\n=== Шаг 3: Обучение LightGBM (LambdaRank + Binary) ===")
     model, importance = train_ranker(train_df_fit, val_df, FEATURE_COLS, seed=cfg.random_seed, n_jobs=cfg.n_jobs)
 
-    val_preds = score_and_extract_top_k(model, val_df, top_k=cfg.top_k_output)
-    val_metrics = evaluate_predictions(val_gt, val_preds, ndcg_k=cfg.top_k_output, recall_k=100)
-    print(f"\n>>> ИТОГ НА ВАЛИДАЦИИ (LightGBM): NDCG@{cfg.top_k_output} = {val_metrics[f'ndcg@{cfg.top_k_output}']:.5f} <<<")
+    for mode_name, label in [("rank", "LambdaRank"), ("bin", "Binary"), ("blend", "Blend 50/50")]:
+        preds_m = score_and_extract_top_k(model, val_df, top_k=cfg.top_k_output, mode=mode_name)
+        met_m = evaluate_predictions(val_gt, preds_m, ndcg_k=cfg.top_k_output, recall_k=100)
+        print(f"  [Val {label:12s}] NDCG@{cfg.top_k_output} = {met_m[f'ndcg@{cfg.top_k_output}']:.5f}")
 
-    print("\nТоп-15 признаков по gain:")
+    print("\nТоп-15 признаков по gain (LambdaRank):")
     for feat_name, gain in importance[:15]:
         print(f"  {feat_name:28s}: {gain:,.1f}")
 
     if args.only_val:
         print(f"\nГотово за {time.time() - t_total:.1f}с")
         return
+
+    # Перед финальным инференсом на тесте дообучаем модели на Train 1 + Train 2 + Val (3 полных дня)
+    # с зафиксированным на валидации числом итераций
+    print("\n=== Шаг 3.5: Дообучение на Train + Val (3 среза) для тестового инференса ===")
+    val_pos_reqs = val_df.group_by("req_idx").agg(pl.col("label").sum().alias("pos")).filter(pl.col("pos") > 0)
+    val_df_fit = (
+        val_df.join(val_pos_reqs.select("req_idx"), on="req_idx", how="semi")
+        .with_columns((pl.col("req_idx") + req_offset).cast(pl.UInt32).alias("req_idx"))
+    )
+    full_train_df = pl.concat([train_df_fit, val_df_fit], rechunk=True)
+    print(
+        f"Full Train (Train+Val): {len(full_train_df):,} строк "
+        f"({full_train_df['req_idx'].n_unique():,} запросов), "
+        f"iters=(rank={model.rank_best_iter}, bin={model.bin_best_iter})"
+    )
+    model = refit_ranker_on_full(
+        full_train_df,
+        FEATURE_COLS,
+        rank_iters=model.rank_best_iter,
+        bin_iters=model.bin_best_iter,
+        rank_weight=model.rank_weight,
+        seed=cfg.random_seed,
+        n_jobs=cfg.n_jobs,
+    )
 
     print("\n=== Шаг 4: Инференс на тестовых запросах (cutoff = 0) ===")
     req_main = pl.read_parquet(requests_path)
