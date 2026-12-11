@@ -147,10 +147,10 @@ def prepare_dataset_for_split(
     rrf_preds: Dict[int, List[int]] = {}
     for r_idx, it in zip(cands_df["req_idx"].to_list(), cands_df["item_id"].to_list()):
         rrf_preds.setdefault(int(r_idx), []).append(int(it))
-    base_metrics = evaluate_predictions(gt_dict, rrf_preds, ndcg_k=cfg.top_k_output, recall_k=cfg.max_candidates)
+    base_metrics = evaluate_predictions(gt_dict, rrf_preds, ndcg_k=cfg.top_k_output, recall_k=100)
     print(
         f"[{name}] Стадия 1 (RRF baseline): "
-        f"Recall@{cfg.max_candidates}={base_metrics[f'recall@{cfg.max_candidates}']:.4f}, "
+        f"Recall@100={base_metrics['recall@100']:.4f}, "
         f"NDCG@{cfg.top_k_output}={base_metrics[f'ndcg@{cfg.top_k_output}']:.4f}"
     )
 
@@ -296,29 +296,35 @@ def main() -> None:
     )
     print(f"Активных объявлений в каталоге (с region_id): {len(catalog_df):,}")
 
-    print("\n=== Шаг 1: Подготовка временных срезов Train (-48ч) и Val (-24ч) ===")
-    train_reqs, train_gt = build_offline_split(history_path, catalog_df, cfg.train_cutoff_us, cfg)
+    print("\n=== Шаг 1-2: Подготовка временных срезов Train (-72ч, -48ч) и Val (-24ч) ===")
+    train_parts: List[pl.DataFrame] = []
+    req_offset = 0
+    for idx_s, t_cut in enumerate(cfg.train_cutoffs_us):
+        s_name = f"train_{idx_s + 1}"
+        t_reqs, t_gt = build_offline_split(history_path, catalog_df, t_cut, cfg)
+        print(f"[{s_name}] Запросов: {len(t_reqs):,}")
+        t_df = prepare_dataset_for_split(s_name, history_path, catalog_df, t_reqs, t_gt, t_cut, cfg)
+        # Оставляем только запросы с >=1 позитивом среди кандидатов (для LambdaRank)
+        pos_reqs = t_df.group_by("req_idx").agg(pl.col("label").sum().alias("pos")).filter(pl.col("pos") > 0)
+        t_df = t_df.join(pos_reqs.select("req_idx"), on="req_idx", how="semi")
+        # Сдвигаем req_idx, чтобы группы из разных срезов не пересекались
+        t_df = t_df.with_columns((pl.col("req_idx") + req_offset).cast(pl.UInt32).alias("req_idx"))
+        req_offset += len(t_reqs) + 1
+        train_parts.append(t_df)
+
+    train_df_fit = pl.concat(train_parts, rechunk=True)
+    n_train_groups = train_df_fit["req_idx"].n_unique()
+    print(f"Итого Train для LambdaRank: {len(train_df_fit):,} строк ({n_train_groups:,} запросов с >=1 позитивом)")
+
     val_reqs, val_gt = build_offline_split(history_path, catalog_df, cfg.val_cutoff_us, cfg)
-    print(f"Train запросов: {len(train_reqs):,} | Val запросов: {len(val_reqs):,}")
-
-    print("\n=== Шаг 2: Кандидатогенерация и фичи ===")
-    train_df = prepare_dataset_for_split("train", history_path, catalog_df, train_reqs, train_gt, cfg.train_cutoff_us, cfg)
+    print(f"[val] Запросов: {len(val_reqs):,}")
     val_df = prepare_dataset_for_split("val", history_path, catalog_df, val_reqs, val_gt, cfg.val_cutoff_us, cfg)
-
-    # Оставляем в train только запросы, где среди кандидатов нашелся хотя бы 1 позитив
-    # (для LambdaRank запросы без позитивов дают нулевой градиент)
-    pos_reqs = train_df.group_by("req_idx").agg(pl.col("label").sum().alias("pos")).filter(pl.col("pos") > 0)
-    train_df_fit = train_df.join(pos_reqs.select("req_idx"), on="req_idx", how="semi")
-    print(
-        f"Train для LambdaRank: {len(train_df_fit):,} строк "
-        f"({len(pos_reqs):,} запросов с >=1 позитивом среди кандидатов)"
-    )
 
     print("\n=== Шаг 3: Обучение LightGBM LambdaRank ===")
     model, importance = train_ranker(train_df_fit, val_df, FEATURE_COLS, seed=cfg.random_seed, n_jobs=cfg.n_jobs)
 
     val_preds = score_and_extract_top_k(model, val_df, top_k=cfg.top_k_output)
-    val_metrics = evaluate_predictions(val_gt, val_preds, ndcg_k=cfg.top_k_output, recall_k=cfg.max_candidates)
+    val_metrics = evaluate_predictions(val_gt, val_preds, ndcg_k=cfg.top_k_output, recall_k=100)
     print(f"\n>>> ИТОГ НА ВАЛИДАЦИИ (LightGBM): NDCG@{cfg.top_k_output} = {val_metrics[f'ndcg@{cfg.top_k_output}']:.5f} <<<")
 
     print("\nТоп-15 признаков по gain:")

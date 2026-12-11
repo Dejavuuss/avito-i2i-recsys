@@ -11,8 +11,10 @@ FEATURE_COLS: List[str] = [
     # 1. Скоры и ранги со стадии кандидатогенерации
     "anchor_i2i_score",
     "anchor_i2i_rank",
+    "anchor_intent_i2i_score",
     "user_i2i_score",
     "user_i2i_rank",
+    "user_intent_i2i_score",
     "user_hist_score",
     "user_hist_rank",
     "pop_loc_rank",
@@ -49,10 +51,14 @@ FEATURE_COLS: List[str] = [
     "user_favs_all",
     "user_msgs_all",
     "user_msg_rate",
-    # 5. Относительные признаки внутри списка кандидатов одного запроса
+    # 5. Тренды и относительные признаки внутри списка кандидатов одного запроса
+    "item_views_trend",
     "rrf_score_rel",
     "user_i2i_score_rel",
     "anchor_i2i_score_rel",
+    "user_intent_i2i_score_rel",
+    "anchor_intent_i2i_score_rel",
+    "item_msgs_7d_rel",
 ]
 
 
@@ -266,6 +272,10 @@ def build_feature_table(
         ((pl.col("item_views_all") + 1.0) / (pl.col("anchor_views_all") + 1.0))
         .cast(pl.Float32)
         .alias("item_to_anchor_views_ratio"),
+        # Тренд просмотров: насколько активно объявление смотрят последние 24ч относительно средней за 7д
+        ((pl.col("item_views_24h") + 1.0) / (pl.col("item_views_7d") / 7.0 + 1.0))
+        .cast(pl.Float32)
+        .alias("item_views_trend"),
         # Относительные скоры внутри одного запроса (помогают ранжировщику сравнивать кандидатов между собой)
         (pl.col("rrf_score") / (pl.col("rrf_score").max().over("req_idx") + 1e-6))
         .cast(pl.Float32)
@@ -276,6 +286,15 @@ def build_feature_table(
         (pl.col("anchor_i2i_score") / (pl.col("anchor_i2i_score").max().over("req_idx") + 1e-6))
         .cast(pl.Float32)
         .alias("anchor_i2i_score_rel"),
+        (pl.col("user_intent_i2i_score") / (pl.col("user_intent_i2i_score").max().over("req_idx") + 1e-6))
+        .cast(pl.Float32)
+        .alias("user_intent_i2i_score_rel"),
+        (pl.col("anchor_intent_i2i_score") / (pl.col("anchor_intent_i2i_score").max().over("req_idx") + 1e-6))
+        .cast(pl.Float32)
+        .alias("anchor_intent_i2i_score_rel"),
+        (pl.col("item_msgs_7d") / (pl.col("item_msgs_7d").max().over("req_idx") + 1.0))
+        .cast(pl.Float32)
+        .alias("item_msgs_7d_rel"),
     ]).drop(["_ui_last_us", "item_location_id", "anchor_location_id", "anchor_view_offset_us"])
 
     return df

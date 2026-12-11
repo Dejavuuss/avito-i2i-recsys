@@ -58,7 +58,7 @@ def train_ranker(
         lambdarank_truncation_level=20,
         n_estimators=1200,
         learning_rate=0.03,
-        num_leaves=31,
+        num_leaves=63,
         min_child_samples=100,
         subsample=0.8,
         subsample_freq=1,
